@@ -18,6 +18,23 @@ DONE = "data: [DONE]\n\n"
 FALLBACK_TEXT = "[Upstream LLM unavailable. Please retry shortly.]"
 
 
+# Strong references so pending charge tasks aren't garbage-collected.
+_pending_charges: set[asyncio.Task] = set()
+
+
+def _charge_in_background(org_id: str, text: str):
+    """Bill completion tokens in a separate task.
+
+    A separate task is not cancelled when the request's own task is cancelled
+    by a client disconnect, so the charge still lands.
+    """
+    if not text:
+        return
+    task = asyncio.create_task(deduct_completion_tokens(org_id, estimate_tokens(text)))
+    _pending_charges.add(task)
+    task.add_done_callback(_pending_charges.discard)
+
+
 def init_upstream_client():
     global llm_client
     if UPSTREAM_API_KEY:
@@ -74,6 +91,38 @@ async def stream_upstream_and_cache(
     collected: list[str] = []
     succeeded = False
 
+    try:
+        async for event in _generate(model, messages, org_id, collected):
+            yield event
+        succeeded = True
+    except UpstreamFailed:
+        pass  # fallback already streamed; don't cache
+    finally:
+        # Runs even when the client disconnects mid-stream (the generator is
+        # closed at a yield), so tokens already generated are always billed.
+        _charge_in_background(org_id, "".join(collected))
+
+    full_response = "".join(collected)
+    # Never cache a fallback or a partial answer: every later similar prompt
+    # would be served the failure.
+    if succeeded and full_response.strip() and vector is not None:
+        await upsert_cache_record(
+            org_id, model, ctx_hash, messages[-1].content, full_response, vector
+        )
+
+    yield DONE
+
+
+class UpstreamFailed(Exception):
+    pass
+
+
+async def _generate(model, messages, org_id, collected: list[str]):
+    """Yield SSE events, appending answer text to `collected`.
+
+    On upstream failure, yields the fallback event and then raises
+    UpstreamFailed so the caller knows not to cache.
+    """
     if llm_client:
         try:
             stream = await asyncio.wait_for(
@@ -89,10 +138,10 @@ async def stream_upstream_and_cache(
                 if delta:
                     collected.append(delta)
                     yield sse_chunk(delta)
-            succeeded = True
         except Exception as exc:
             log.warning("Upstream failed for org %s: %s", org_id, type(exc).__name__)
             yield sse_chunk(FALLBACK_TEXT)
+            raise UpstreamFailed from exc
     else:
         # Mock upstream for local runs without an API key.
         simulated = (
@@ -103,16 +152,3 @@ async def stream_upstream_and_cache(
             collected.append(piece)
             yield sse_chunk(piece)
             await asyncio.sleep(0.005)
-        succeeded = True
-
-    full_response = "".join(collected)
-    if full_response:
-        await deduct_completion_tokens(org_id, estimate_tokens(full_response))
-    # Never cache a fallback or a partial answer: every later similar prompt
-    # would be served the failure.
-    if succeeded and full_response.strip() and vector is not None:
-        await upsert_cache_record(
-            org_id, model, ctx_hash, messages[-1].content, full_response, vector
-        )
-
-    yield DONE

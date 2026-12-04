@@ -1,6 +1,9 @@
+import asyncio
+
 import httpx
 
 from app import streaming
+from app.config import Message
 from tests.conftest import FakeLLM, ask, cached_points, sse_text
 
 Q = "Explain the CAP theorem in distributed systems."
@@ -65,3 +68,16 @@ async def test_multiline_answers_survive_streaming_and_cache_hits(gateway):
     assert sse_text(hit.text) == answer
     # Cache metadata travels as an SSE comment, not as answer text.
     assert "cache_hit" not in sse_text(hit.text)
+
+
+async def test_client_disconnect_still_bills_generated_tokens(gateway):
+    streaming.llm_client = FakeLLM(["word " * 40, "word " * 40, "never sent"])
+    stream = streaming.stream_upstream_and_cache(
+        "org_dc", "m", [Message(role="user", content=Q)], "ctx", None
+    )
+    await stream.__anext__()  # first chunk reaches the client...
+    await stream.aclose()  # ...then the client disconnects
+    await asyncio.gather(*streaming._pending_charges)
+
+    assert int(await gateway.redis.get("rate_limit:tokens:org_dc")) > 0
+    assert await cached_points() == 0
