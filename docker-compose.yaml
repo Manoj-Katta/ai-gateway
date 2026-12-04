@@ -25,6 +25,7 @@ services:
       - REDIS_URL=redis://redis:6379
       - GROQ_API_KEY=${GROQ_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - GATEWAY_API_KEYS=${GATEWAY_API_KEYS:-}
     depends_on:
       - qdrant
       - redis

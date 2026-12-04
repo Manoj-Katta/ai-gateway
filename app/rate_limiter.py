@@ -1,8 +1,16 @@
-from fastapi import HTTPException, status
+import logging
+
 import redis.asyncio as aioredis
+from fastapi import HTTPException, status
+
 from app.config import REDIS_URL
 
-TOKEN_BUCKET_LUA = """
+log = logging.getLogger(__name__)
+
+WINDOW_SECONDS = 60
+
+# Reserve tokens only if the whole request fits in the remaining budget.
+RESERVE_LUA = """
 local key = KEYS[1]
 local requested = tonumber(ARGV[1])
 local budget = tonumber(ARGV[2])
@@ -14,40 +22,60 @@ if current + requested > budget then
 end
 
 local updated = redis.call("INCRBY", key, requested)
-if updated == requested then
+if redis.call("TTL", key) < 0 then
     redis.call("EXPIRE", key, window)
 end
 return budget - updated
 """
 
+# Charge tokens after the fact. Always leaves the key with a TTL: if the window
+# expired mid-stream, a bare INCRBY would recreate the key with no expiry and
+# lock the org out until someone deleted it by hand.
+CHARGE_LUA = """
+local key = KEYS[1]
+local tokens = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+
+local updated = redis.call("INCRBY", key, tokens)
+if redis.call("TTL", key) < 0 then
+    redis.call("EXPIRE", key, window)
+end
+return updated
+"""
+
 redis_client: aioredis.Redis = None
-lua_sha: str = None
+reserve_script = None
+charge_script = None
 
 
-async def init_redis():
-    global redis_client, lua_sha
-    redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
-    try:
-        lua_sha = await redis_client.script_load(TOKEN_BUCKET_LUA)
-    except Exception:
-        lua_sha = None
+def _key(org_id: str) -> str:
+    return f"rate_limit:tokens:{org_id}"
+
+
+async def init_redis(client: aioredis.Redis | None = None):
+    global redis_client, reserve_script, charge_script
+    redis_client = client or aioredis.from_url(REDIS_URL, decode_responses=True)
+    # register_script runs EVALSHA and falls back to EVAL on NOSCRIPT, so the
+    # limiter keeps working if Redis was down at startup or restarts later.
+    reserve_script = redis_client.register_script(RESERVE_LUA)
+    charge_script = redis_client.register_script(CHARGE_LUA)
 
 
 async def close_redis():
-    global redis_client
     if redis_client:
         await redis_client.aclose()
 
 
 async def enforce_token_rate_limit(org_id: str, tokens: int, budget: int) -> int:
-    """Execute Redis Lua script atomically; opens circuit breaker if Redis is unreachable."""
-    if not redis_client or not lua_sha:
+    """Reserve prompt tokens atomically. Fails open if Redis is unreachable."""
+    if reserve_script is None:
         return budget
-
-    key = f"rate_limit:tokens:{org_id}"
     try:
-        remaining = await redis_client.evalsha(lua_sha, 1, key, tokens, budget, 60)
+        remaining = await reserve_script(
+            keys=[_key(org_id)], args=[tokens, budget, WINDOW_SECONDS]
+        )
     except Exception:
+        log.warning("Rate limiter unavailable; allowing request for org %s", org_id, exc_info=True)
         return budget
 
     if int(remaining) < 0:
@@ -59,9 +87,10 @@ async def enforce_token_rate_limit(org_id: str, tokens: int, budget: int) -> int
 
 
 async def deduct_completion_tokens(org_id: str, tokens: int):
-    """Increment token usage following upstream stream completion."""
-    if redis_client:
-        try:
-            await redis_client.incrby(f"rate_limit:tokens:{org_id}", tokens)
-        except Exception:
-            pass
+    """Charge completion tokens once the upstream stream finishes."""
+    if charge_script is None:
+        return
+    try:
+        await charge_script(keys=[_key(org_id)], args=[tokens, WINDOW_SECONDS])
+    except Exception:
+        log.warning("Could not charge %d completion tokens to org %s", tokens, org_id, exc_info=True)
