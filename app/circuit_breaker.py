@@ -13,9 +13,10 @@ class CircuitBreaker:
     failure opens it for another cooldown. A trial that hasn't reported back
     within one cooldown is abandoned so another request can try.
 
-    Only errors marked provider_fault count, i.e. ones a caller can't cause
-    (provider unreachable or returning 5xx), so no single tenant can open the
-    circuit for everyone with slow or invalid requests.
+    Only errors marked provider_fault count: failures to connect to the
+    provider, which no caller can cause. So no tenant can open the circuit
+    for everyone, or keep it open by making its own trial request fail.
+    Only a real success closes it.
     """
 
     def __init__(self, failure_threshold: int, cooldown_s: float, clock=time.monotonic):
@@ -54,12 +55,19 @@ class CircuitBreaker:
         )
 
     def record(self, exc: BaseException | None, trial: bool):
-        """Record a call's outcome: None for success, else the error it raised."""
-        if exc is None or not getattr(exc, "provider_fault", False):
-            # The provider answered (even a 4xx means it's up).
+        """Record a call's outcome: None for success, else the error it raised.
+
+        Errors that aren't provider faults (4xx, read timeouts...) are neutral:
+        they neither count as failures nor prove the provider healthy, so a
+        caller can't use them to reset the count or close an open circuit.
+        """
+        if exc is None:
             self._failures = 0
             self._opened_at = None
             self._trial_started_at = None
+            return
+        if not getattr(exc, "provider_fault", False):
+            self.release(trial)
             return
         if trial or self._opened_at is not None:
             self._opened_at = self.clock()
@@ -117,12 +125,11 @@ class BreakerUpstream:
                 self.breaker.record(None, trial)
                 recorded = True
         except GatewayError as exc:
+            # Errors after the provider started answering aren't counted: a
+            # slow-reading client can cause the provider to drop the stream.
             if not recorded:
                 self.breaker.record(exc, trial)
                 recorded = True
-            elif exc.provider_fault:
-                # e.g. the connection dropped mid-stream
-                self.breaker.record(exc, trial=False)
             raise
         finally:
             if not recorded:

@@ -125,6 +125,31 @@ async def test_stream_trial_succeeds_on_first_chunk_not_at_the_end(gw):
     await stream.aclose()
 
 
+def test_non_fault_errors_neither_close_the_circuit_nor_reset_the_count():
+    clock = Clock()
+    b = CircuitBreaker(2, 30, clock=clock)
+    fail(b)
+    fail(b, status=400, fault=False)  # a caller's bad request in between...
+    fail(b)  # ...doesn't reset the count
+    assert b.state == "open"
+
+    clock.now += 30
+    trial = b.acquire()
+    fail(b, status=504, trial=trial, fault=False)  # trial hits a read timeout
+    assert b.state == "half_open"  # not closed
+    assert b.acquire() is True  # slot released for the next trial
+
+
+async def test_errors_after_the_stream_started_dont_count(gw):
+    breaker = CircuitBreaker(1, 30)
+    up = BreakerUpstream(
+        FakeUpstream(["word " * 20, GatewayError(502, "dropped", provider_fault=True), "never"]), breaker
+    )
+    with pytest.raises(GatewayError):
+        [c async for c in up.stream({"model": "m", "messages": user(Q)})]
+    assert breaker.state == "closed"
+
+
 def test_stuck_trial_is_abandoned_after_a_cooldown():
     clock = Clock()
     b = CircuitBreaker(1, 30, clock=clock)
@@ -138,12 +163,18 @@ def test_stuck_trial_is_abandoned_after_a_cooldown():
 @pytest.mark.parametrize(
     "handler, fault",
     [
-        (lambda r: httpx.Response(500, text="boom"), True),
-        (lambda r: httpx.Response(403, json={"error": {"message": "model not allowed"}}), False),
-        (lambda r: httpx.Response(400, json={"error": {"message": "bad"}}), False),
+        # Can't connect: the only provider faults.
         (lambda r: (_ for _ in ()).throw(httpx.ConnectError("refused", request=r)), True),
         (lambda r: (_ for _ in ()).throw(httpx.ConnectTimeout("no route", request=r)), True),
+        # A caller can cause all of these with what they send.
+        (lambda r: httpx.Response(500, text="boom"), False),
+        (lambda r: httpx.Response(503, text="model overloaded"), False),
+        (lambda r: httpx.Response(504, text="generation too long for proxy"), False),
+        (lambda r: httpx.Response(403, json={"error": {"message": "model not allowed"}}), False),
+        (lambda r: httpx.Response(400, json={"error": {"message": "bad"}}), False),
         (lambda r: (_ for _ in ()).throw(httpx.ReadTimeout("long answer", request=r)), False),
+        (lambda r: (_ for _ in ()).throw(httpx.PoolTimeout("pool full of slow streams", request=r)), False),
+        (lambda r: (_ for _ in ()).throw(httpx.ReadError("reset after huge body", request=r)), False),
     ],
 )
 async def test_only_provider_side_failures_are_faults(handler, fault):

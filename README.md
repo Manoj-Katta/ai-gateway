@@ -86,7 +86,7 @@ ai-gateway/
 
 **Errors** use OpenAI's format, so SDKs raise their usual exceptions and retry as normal: 400 invalid request, 401 bad key, 429 over budget (with `Retry-After`), 502 provider error, 503 circuit open (with `Retry-After`), 504 provider timeout. A failure after streaming has started is sent as an error event.
 
-**Circuit breaker.** After `CIRCUIT_FAILURE_THRESHOLD` consecutive provider failures, requests that need the provider fail fast with 503 and `Retry-After` for `CIRCUIT_COOLDOWN_S`, instead of each waiting for a timeout. Then one trial request goes through: success closes the circuit, failure reopens it. Cache hits keep working while it's open.
+**Circuit breaker.** After `CIRCUIT_FAILURE_THRESHOLD` consecutive failures to connect to the provider, requests that need the provider fail fast with 503 and `Retry-After` for `CIRCUIT_COOLDOWN_S`, instead of each waiting for a timeout. Then one trial request goes through: success closes the circuit, failure reopens it. Cache hits keep working while it's open.
 
 **Other endpoints.** `GET /v1/models` returns the provider's model list (used by many tools on startup). `GET /health` reports Qdrant, Redis and circuit state; it returns 503 only when Qdrant is down, since requests can't be served without it.
 
@@ -104,7 +104,7 @@ ai-gateway/
 | `ORG_TOKEN_BUDGET_PER_MIN` | `5000` | Per-org token budget per minute |
 | `DEFAULT_COMPLETION_RESERVE` | `1024` | Answer tokens reserved up front when a request sets no `max_tokens` |
 | `UPSTREAM_STREAM_USAGE` | `true` | Ask the provider for usage in streams; set `false` for providers that reject `stream_options` |
-| `CIRCUIT_FAILURE_THRESHOLD` | `5` | Consecutive provider failures (502/504) before the circuit opens |
+| `CIRCUIT_FAILURE_THRESHOLD` | `5` | Consecutive failures to connect to the provider before the circuit opens |
 | `CIRCUIT_COOLDOWN_S` | `30` | How long an open circuit fails fast before one trial request |
 | `CACHE_TTL_SECONDS` | `86400` | Ignore cached answers older than this |
 | `MIN_CACHEABLE_WORDS` | `3` | Shorter messages bypass the cache |

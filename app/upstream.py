@@ -47,15 +47,22 @@ def _error_from_response(resp: httpx.Response) -> GatewayError:
         return GatewayError(429, f"Upstream rate limit: {message}", headers=headers)
     if 400 <= status < 500:
         return GatewayError(400 if status == 422 else status, message)
-    return GatewayError(502, f"Upstream error ({status}): {message}", provider_fault=status >= 500)
+    # Not a provider fault: any status, even 502/503/504, can be tied to the
+    # request (a very long generation, one model being down).
+    return GatewayError(502, f"Upstream error ({status}): {message}")
+
+
+# Provider faults (what trips the circuit breaker) are failures to *connect*:
+# they happen before any of the request is sent, so no caller can cause them.
+# Everything else (read timeouts, resets, 5xx, pool exhaustion from many slow
+# streams) can be caused by what a caller sends.
+CONNECT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout)
 
 
 def _timeout_error(exc: httpx.TimeoutException) -> GatewayError:
-    # Can't connect at all: the provider is down. A read timeout can be
-    # caused by the caller (huge prompt, very long answer), so it doesn't
-    # count against the provider.
-    unreachable = isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
-    return GatewayError(504, "Upstream LLM timed out.", provider_fault=unreachable)
+    return GatewayError(
+        504, "Upstream LLM timed out.", provider_fault=isinstance(exc, CONNECT_FAILURES)
+    )
 
 
 class HttpUpstream:
@@ -86,7 +93,9 @@ class HttpUpstream:
             raise _timeout_error(exc) from exc
         except httpx.HTTPError as exc:
             raise GatewayError(
-                502, f"Upstream LLM unreachable ({type(exc).__name__}).", provider_fault=True
+                502,
+                f"Upstream LLM unreachable ({type(exc).__name__}).",
+                provider_fault=isinstance(exc, CONNECT_FAILURES),
             ) from exc
         if resp.status_code >= 400:
             raise _error_from_response(resp)
@@ -105,7 +114,9 @@ class HttpUpstream:
             raise _timeout_error(exc) from exc
         except httpx.HTTPError as exc:
             raise GatewayError(
-                502, f"Upstream LLM unreachable ({type(exc).__name__}).", provider_fault=True
+                502,
+                f"Upstream LLM unreachable ({type(exc).__name__}).",
+                provider_fault=isinstance(exc, CONNECT_FAILURES),
             ) from exc
         if resp.status_code >= 400:
             raise _error_from_response(resp)
@@ -145,7 +156,9 @@ class HttpUpstream:
             raise _timeout_error(exc) from exc
         except httpx.HTTPError as exc:
             raise GatewayError(
-                502, f"Upstream LLM unreachable ({type(exc).__name__}).", provider_fault=True
+                502,
+                f"Upstream LLM unreachable ({type(exc).__name__}).",
+                provider_fault=isinstance(exc, CONNECT_FAILURES),
             ) from exc
         except json.JSONDecodeError as exc:
             raise GatewayError(502, "Upstream sent a malformed stream event.") from exc
