@@ -26,6 +26,8 @@ services:
       - GROQ_API_KEY=${GROQ_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - GATEWAY_API_KEYS=${GATEWAY_API_KEYS:-}
+      - UPSTREAM_BASE_URL=${UPSTREAM_BASE_URL:-}
+      - UPSTREAM_API_KEY=${UPSTREAM_API_KEY:-}
     depends_on:
       - qdrant
       - redis
