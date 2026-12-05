@@ -9,12 +9,11 @@ from app import config, gateway, rate_limiter
 from tests.conftest import FakeUpstream, create, stream_text, upstream_error, user
 
 Q = "How do I scale Kubernetes pods horizontally?"
-KEY = "rate_limit:tokens:{}"
 
 
 async def used(gw, org):
     await asyncio.gather(*gateway._pending_charges)
-    return int(await gw.redis.get(KEY.format(org)) or 0)
+    return int(await gw.redis.get(rate_limiter._key(org)) or 0)
 
 
 async def test_reservation_is_capped_at_remaining_budget(gw):
@@ -36,7 +35,7 @@ async def test_settle_never_goes_negative(gw):
 async def test_refund_never_lands_in_a_later_window(gw):
     _, reserved, old_window = await rate_limiter.enforce_token_rate_limit("o", 10, 1000, 2000)
     # The window expires while the answer streams; a new window starts.
-    await gw.redis.delete(KEY.format("o"), KEY.format("o") + ":gen")
+    await gw.redis.delete(*rate_limiter._keys("o"))
     await rate_limiter.enforce_token_rate_limit("o", 500, 0, 2000)
     await rate_limiter.settle_tokens("o", reserved, actual=20, window_id=old_window)
     assert await used(gw, "o") == 500  # the old reservation's refund isn't taken from it

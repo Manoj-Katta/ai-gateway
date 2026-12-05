@@ -80,7 +80,9 @@ settle_script = None
 
 
 def _key(org_id: str) -> str:
-    return f"rate_limit:tokens:{org_id}"
+    # The {org} hash tag keeps both keys in one Redis Cluster slot, which the
+    # two-key Lua scripts require.
+    return f"rate_limit:tokens:{{{org_id}}}"
 
 
 def _keys(org_id: str) -> list[str]:
@@ -117,7 +119,7 @@ async def enforce_token_rate_limit(
         )
     except Exception:
         log.warning("Rate limiter unavailable; allowing request for org %s", org_id, exc_info=True)
-        return budget, 0
+        return budget, 0, ""
 
     if int(remaining) < 0:
         retry_after = WINDOW_SECONDS
