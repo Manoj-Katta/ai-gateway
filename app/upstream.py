@@ -77,9 +77,12 @@ class HttpUpstream:
         if resp.status_code >= 400:
             raise _error_from_response(resp)
         try:
-            return resp.json()
+            data = resp.json()
         except ValueError as exc:
             raise GatewayError(502, "Upstream returned invalid JSON.") from exc
+        if not isinstance(data, dict):
+            raise GatewayError(502, "Upstream returned an unexpected response.")
+        return data
 
     async def stream(self, body: dict) -> AsyncIterator[dict]:
         try:

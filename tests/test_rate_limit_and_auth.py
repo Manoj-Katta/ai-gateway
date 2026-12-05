@@ -124,3 +124,42 @@ async def test_every_choice_is_billed_without_provider_usage(gw, stream):
         await create(client, messages=user(Q), n=2)
     # ~25 prompt tokens + 2 x 100 completion tokens; billing only choice 0 gives ~125.
     assert int(await gw.redis.get(f"rate_limit:tokens:{org}")) >= 200
+
+
+class MalformedUpstream:
+    """Provider returning null messages / junk chunks, with no usage."""
+
+    async def complete(self, body):
+        return {"choices": [
+            {"index": 0, "message": None, "finish_reason": "stop"},
+            "junk",
+            {"index": 1, "message": {"role": "assistant", "content": None,
+                                     "tool_calls": [{"id": "t", "type": "function",
+                                                     "function": {"name": "f", "arguments": "y" * 800}}]},
+             "finish_reason": "tool_calls"},
+        ]}
+
+    async def stream(self, body):
+        yield {"choices": [{"index": 0, "delta": None}], "usage": "junk"}
+        yield {"choices": ["junk", {"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "function": {"name": "f", "arguments": "y" * 800}}]}, "finish_reason": "tool_calls"}]}
+
+    async def aclose(self):
+        pass
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_malformed_provider_responses_are_still_billed(gw, stream):
+    gw.set_upstream(MalformedUpstream())
+    org = f"malformed_{stream}"
+    client = gw.http
+    resp = await client.post(
+        "/v1/chat/completions",
+        headers={"X-Org-Id": org},
+        json={"model": "m", "messages": user(Q), "stream": stream},
+    )
+    assert resp.status_code == 200
+    await asyncio.gather(*gateway._pending_charges)
+    # ~25 prompt tokens + ~200 for the tool-call arguments.
+    assert int(await gw.redis.get(f"rate_limit:tokens:{org}")) >= 200
+    assert await cached_points() == 0

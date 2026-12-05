@@ -63,6 +63,21 @@ def _charge_in_background(org_id: str, tokens: int):
     task.add_done_callback(_pending_charges.discard)
 
 
+def _billable_text(message) -> str:
+    """Text a provider generated in one message: content plus any tool calls.
+
+    Tolerates malformed messages (null, non-dict) so billing never crashes.
+    """
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    text = content if isinstance(content, str) else ""
+    for key in ("tool_calls", "function_call"):
+        if message.get(key):
+            text += json.dumps(message[key])
+    return text
+
+
 def _completion_tokens(usage: dict | None, text: str) -> int:
     if usage and isinstance(usage.get("completion_tokens"), int):
         return usage["completion_tokens"]
@@ -135,7 +150,9 @@ def _respond_from_cache(req, text: str, headers: dict, score: float, lookup_ms: 
 
 def _storable_text(choice: dict) -> str | None:
     """The answer text if it's safe to cache: a complete, plain-text answer."""
-    message = choice.get("message") or {}
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        return None
     content = message.get("content")
     if (
         choice.get("finish_reason") == "stop"
@@ -149,16 +166,12 @@ def _storable_text(choice: dict) -> str | None:
 
 async def _complete_from_upstream(body: dict, org_id: str, headers: dict, store):
     resp = await upstream.complete(body)
-    choices = resp.get("choices") or [{}]
-    first = choices[0]
+    choices = [c for c in resp.get("choices") or [] if isinstance(c, dict)]
     # Every choice is billed, not just the first (n > 1).
-    all_text = "".join(
-        c.get("message", {}).get("content") or ""
-        for c in choices
-        if isinstance(c.get("message", {}).get("content"), str)
-    )
-    await deduct_completion_tokens(org_id, _completion_tokens(resp.get("usage"), all_text))
-    if store and len(choices) == 1 and (answer := _storable_text(first)):
+    all_text = "".join(_billable_text(c.get("message")) for c in choices)
+    usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else None
+    await deduct_completion_tokens(org_id, _completion_tokens(usage, all_text))
+    if store and len(choices) == 1 and (answer := _storable_text(choices[0])):
         await store(answer)
     return JSONResponse(resp, headers=headers)
 
@@ -186,15 +199,25 @@ async def _relay(first: dict, chunks: AsyncIterator[dict], org_id: str, store):
     usage = None
     completed = False
 
-    def observe(chunk: dict):
+    def observe(chunk):
+        # Tolerates malformed chunks (non-dict pieces) so billing never crashes.
         nonlocal finish_reason, saw_tool_calls, usage
-        if chunk.get("usage"):
+        if not isinstance(chunk, dict):
+            return
+        if isinstance(chunk.get("usage"), dict):
             usage = chunk["usage"]
         for choice in chunk.get("choices") or []:
-            delta = choice.get("delta") or {}
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                delta = {}
             content = delta.get("content")
             if isinstance(content, str):
                 billed_parts.append(content)
+            for key in ("tool_calls", "function_call"):
+                if delta.get(key):
+                    billed_parts.append(json.dumps(delta[key]))
             if choice.get("index", 0) != 0:
                 continue
             if isinstance(content, str):

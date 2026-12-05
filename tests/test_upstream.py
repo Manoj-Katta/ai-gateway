@@ -90,3 +90,9 @@ async def test_mock_upstream_shapes():
     chunks = [c async for c in mock.stream({**BODY, "stream_options": {"include_usage": True}})]
     assert chunks[-1]["usage"] is not None
     assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
+
+
+async def test_non_object_json_is_502():
+    with pytest.raises(GatewayError) as exc:
+        await provider(lambda r: httpx.Response(200, json=["not", "an", "object"])).complete(BODY)
+    assert exc.value.status == 502
