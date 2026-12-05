@@ -14,7 +14,7 @@ Q = "How do I scale Kubernetes pods horizontally?"
 async def test_settling_after_window_expired_sets_a_ttl(gw):
     await rate_limiter.enforce_token_rate_limit("org_x", 10, 0, 100)
     await gw.redis.delete(KEY)  # window expires while the answer is streaming
-    await rate_limiter.settle_tokens("org_x", reserved=10, actual=60)
+    await rate_limiter.settle_tokens("org_x", reserved=10, actual=60, window_id="w")
     assert 0 < await gw.redis.ttl(KEY) <= rate_limiter.WINDOW_SECONDS
 
 

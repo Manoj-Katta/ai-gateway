@@ -18,19 +18,32 @@ async def used(gw, org):
 
 
 async def test_reservation_is_capped_at_remaining_budget(gw):
-    remaining, reserved = await rate_limiter.enforce_token_rate_limit("o", 30, 1000, 100)
+    remaining, reserved, window = await rate_limiter.enforce_token_rate_limit("o", 30, 1000, 100)
     assert (remaining, reserved) == (0, 100)
     # Settling to real usage frees the rest of the budget again.
-    await rate_limiter.settle_tokens("o", reserved, 40)
+    await rate_limiter.settle_tokens("o", reserved, 40, window)
     assert await used(gw, "o") == 40
-    remaining, reserved = await rate_limiter.enforce_token_rate_limit("o", 30, 1000, 100)
+    remaining, reserved, _ = await rate_limiter.enforce_token_rate_limit("o", 30, 1000, 100)
     assert (remaining, reserved) == (0, 60)
 
 
 async def test_settle_never_goes_negative(gw):
-    await gw.redis.set(KEY.format("o"), 10, ex=60)
-    await rate_limiter.settle_tokens("o", reserved=100, actual=0)
+    _, _, window = await rate_limiter.enforce_token_rate_limit("o", 10, 0, 100)
+    await rate_limiter.settle_tokens("o", reserved=100, actual=0, window_id=window)
     assert await used(gw, "o") == 0
+
+
+async def test_refund_never_lands_in_a_later_window(gw):
+    _, reserved, old_window = await rate_limiter.enforce_token_rate_limit("o", 10, 1000, 2000)
+    # The window expires while the answer streams; a new window starts.
+    await gw.redis.delete(KEY.format("o"), KEY.format("o") + ":gen")
+    await rate_limiter.enforce_token_rate_limit("o", 500, 0, 2000)
+    await rate_limiter.settle_tokens("o", reserved, actual=20, window_id=old_window)
+    assert await used(gw, "o") == 500  # the old reservation's refund isn't taken from it
+
+    # Extra charges still apply to the current window.
+    await rate_limiter.settle_tokens("o", reserved=10, actual=60, window_id=old_window)
+    assert await used(gw, "o") == 550
 
 
 @pytest.mark.parametrize("stream", [False, True])

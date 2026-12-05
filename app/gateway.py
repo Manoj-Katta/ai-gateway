@@ -34,9 +34,10 @@ _pending_charges: set[asyncio.Task] = set()
 class Billing:
     """One request's token reservation, settled exactly once against real cost."""
 
-    def __init__(self, org_id: str, reserved: int, prompt_estimate: int):
+    def __init__(self, org_id: str, reserved: int, prompt_estimate: int, window_id: str = ""):
         self.org_id = org_id
         self.reserved = reserved
+        self.window_id = window_id
         self.prompt_estimate = prompt_estimate
         self.settled = False
 
@@ -50,7 +51,7 @@ class Billing:
     async def settle(self, actual: int):
         if not self.settled:
             self.settled = True
-            await settle_tokens(self.org_id, self.reserved, actual)
+            await settle_tokens(self.org_id, self.reserved, actual, self.window_id)
 
     def settle_in_background(self, actual: int):
         """Settle in a separate task.
@@ -117,10 +118,10 @@ async def handle_chat(
     # The whole body: tool definitions and other passthrough fields are sent to
     # the provider too, so they count against the budget.
     prompt_tokens = estimate_tokens(json.dumps(body))
-    remaining, reserved = await enforce_token_rate_limit(
+    remaining, reserved, window_id = await enforce_token_rate_limit(
         org_id, prompt_tokens, _completion_reserve(body), budget
     )
-    billing = Billing(org_id, reserved, prompt_tokens)
+    billing = Billing(org_id, reserved, prompt_tokens, window_id)
     headers = {"X-Tokens-Remaining": str(remaining)}
 
     decision = cache_policy.decide(
