@@ -20,6 +20,13 @@ UPSTREAM_TIMEOUT_S = float(os.getenv("UPSTREAM_TIMEOUT_S", 8.0))
 # Non-streaming: max wait for the whole completion.
 UPSTREAM_REQUEST_TIMEOUT_S = float(os.getenv("UPSTREAM_REQUEST_TIMEOUT_S", 120.0))
 
+# Answer tokens reserved up front when the request sets no max_tokens. The
+# reservation is settled against real usage once the answer is done.
+DEFAULT_COMPLETION_RESERVE = int(os.getenv("DEFAULT_COMPLETION_RESERVE", 1024))
+# Ask the provider for usage in streams (stream_options.include_usage) so
+# billing uses real counts. Disable for providers that reject stream_options.
+UPSTREAM_STREAM_USAGE = os.getenv("UPSTREAM_STREAM_USAGE", "true").lower() not in ("0", "false", "no")
+
 QDRANT_HOST = os.getenv("QDRANT_HOST", "localhost")
 QDRANT_PORT = int(os.getenv("QDRANT_PORT", 6333))
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")

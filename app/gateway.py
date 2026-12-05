@@ -20,15 +20,49 @@ from app.openai_schema import (
     completion_object,
     sse,
 )
-from app.rate_limiter import deduct_completion_tokens, enforce_token_rate_limit
+from app.rate_limiter import enforce_token_rate_limit, settle_tokens
 from app.upstream import HttpUpstream, MockUpstream, Upstream
 
 log = logging.getLogger(__name__)
 
 upstream: Upstream = None
 
-# Strong references so pending charge tasks aren't garbage-collected.
+# Strong references so pending settle tasks aren't garbage-collected.
 _pending_charges: set[asyncio.Task] = set()
+
+
+class Billing:
+    """One request's token reservation, settled exactly once against real cost."""
+
+    def __init__(self, org_id: str, reserved: int, prompt_estimate: int):
+        self.org_id = org_id
+        self.reserved = reserved
+        self.prompt_estimate = prompt_estimate
+        self.settled = False
+
+    def actual(self, usage: dict | None, completion_text: str = "") -> int:
+        """Provider-reported tokens when available, otherwise estimates."""
+        if usage and all(isinstance(usage.get(k), int) for k in ("prompt_tokens", "completion_tokens")):
+            return usage["prompt_tokens"] + usage["completion_tokens"]
+        completion = estimate_tokens(completion_text) if completion_text else 0
+        return self.prompt_estimate + completion
+
+    async def settle(self, actual: int):
+        if not self.settled:
+            self.settled = True
+            await settle_tokens(self.org_id, self.reserved, actual)
+
+    def settle_in_background(self, actual: int):
+        """Settle in a separate task.
+
+        A separate task is not cancelled when the request's own task is
+        cancelled by a client disconnect, so the charge still lands.
+        """
+        if self.settled:
+            return
+        task = asyncio.create_task(self.settle(actual))
+        _pending_charges.add(task)
+        task.add_done_callback(_pending_charges.discard)
 
 
 def init_upstream():
@@ -50,19 +84,6 @@ async def close_upstream():
         await upstream.aclose()
 
 
-def _charge_in_background(org_id: str, tokens: int):
-    """Bill completion tokens in a separate task.
-
-    A separate task is not cancelled when the request's own task is cancelled
-    by a client disconnect, so the charge still lands.
-    """
-    if tokens <= 0:
-        return
-    task = asyncio.create_task(deduct_completion_tokens(org_id, tokens))
-    _pending_charges.add(task)
-    task.add_done_callback(_pending_charges.discard)
-
-
 def _billable_text(message) -> str:
     """Text a provider generated in one message: content plus any tool calls.
 
@@ -78,10 +99,13 @@ def _billable_text(message) -> str:
     return text
 
 
-def _completion_tokens(usage: dict | None, text: str) -> int:
-    if usage and isinstance(usage.get("completion_tokens"), int):
-        return usage["completion_tokens"]
-    return estimate_tokens(text) if text else 0
+def _completion_reserve(body: dict) -> int:
+    """Answer tokens to reserve: the request's own limit, or the default, per choice."""
+    limit = body.get("max_completion_tokens") or body.get("max_tokens")
+    if not isinstance(limit, int) or limit <= 0:
+        limit = config.DEFAULT_COMPLETION_RESERVE
+    n = body.get("n")
+    return limit * (n if isinstance(n, int) and n > 1 else 1)
 
 
 async def handle_chat(
@@ -93,7 +117,10 @@ async def handle_chat(
     # The whole body: tool definitions and other passthrough fields are sent to
     # the provider too, so they count against the budget.
     prompt_tokens = estimate_tokens(json.dumps(body))
-    remaining = await enforce_token_rate_limit(org_id, prompt_tokens, budget)
+    remaining, reserved = await enforce_token_rate_limit(
+        org_id, prompt_tokens, _completion_reserve(body), budget
+    )
+    billing = Billing(org_id, reserved, prompt_tokens)
     headers = {"X-Tokens-Remaining": str(remaining)}
 
     decision = cache_policy.decide(
@@ -110,6 +137,8 @@ async def handle_chat(
 
         if result.points and score >= config.SIMILARITY_THRESHOLD:
             headers["X-Cache"] = "HIT"
+            # No answer tokens were generated; the prompt still counts.
+            await billing.settle(prompt_tokens)
             return _respond_from_cache(req, result.points[0].payload["response"], headers, score, lookup_ms)
 
         headers["X-Cache"] = "MISS"
@@ -119,8 +148,8 @@ async def handle_chat(
         headers["X-Cache-Bypass-Reason"] = decision.reason
 
     if req.stream:
-        return await _stream_from_upstream(body, org_id, headers, store)
-    return await _complete_from_upstream(body, org_id, headers, store)
+        return await _stream_from_upstream(req, body, billing, headers, store)
+    return await _complete_from_upstream(body, billing, headers, store)
 
 
 def _cache_writer(org_id: str, model: str, decision: cache_policy.Decision, vector: list[float]):
@@ -164,34 +193,66 @@ def _storable_text(choice: dict) -> str | None:
     return None
 
 
-async def _complete_from_upstream(body: dict, org_id: str, headers: dict, store):
-    resp = await upstream.complete(body)
+async def _complete_from_upstream(body: dict, billing: Billing, headers: dict, store):
+    try:
+        resp = await upstream.complete(body)
+    except GatewayError:
+        await billing.settle(billing.prompt_estimate)  # release the answer reservation
+        raise
     choices = [c for c in resp.get("choices") or [] if isinstance(c, dict)]
     # Every choice is billed, not just the first (n > 1).
     all_text = "".join(_billable_text(c.get("message")) for c in choices)
     usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else None
-    await deduct_completion_tokens(org_id, _completion_tokens(usage, all_text))
+    await billing.settle(billing.actual(usage, all_text))
     if store and len(choices) == 1 and (answer := _storable_text(choices[0])):
         await store(answer)
     return JSONResponse(resp, headers=headers)
 
 
-async def _stream_from_upstream(body: dict, org_id: str, headers: dict, store):
-    chunks = upstream.stream(body)
+async def _stream_from_upstream(req, body: dict, billing: Billing, headers: dict, store):
+    upstream_body = dict(body)
+    if config.UPSTREAM_STREAM_USAGE:
+        # Always ask for real usage; it's passed on only if the client asked too.
+        upstream_body["stream_options"] = {**(body.get("stream_options") or {}), "include_usage": True}
+    chunks = upstream.stream(upstream_body)
     # Pull the first chunk before answering, so a provider that fails up front
     # turns into a proper HTTP error status instead of a broken 200 stream.
     try:
         first = await chunks.__anext__()
     except StopAsyncIteration:
+        await billing.settle(billing.prompt_estimate)
         raise GatewayError(502, "Upstream returned an empty stream.")
+    except GatewayError:
+        await billing.settle(billing.prompt_estimate)
+        raise
     return StreamingResponse(
-        _relay(first, chunks, org_id, store),
+        _relay(first, chunks, billing, store, client_wants_usage=req.include_usage),
         media_type="text/event-stream",
         headers=headers,
     )
 
 
-async def _relay(first: dict, chunks: AsyncIterator[dict], org_id: str, store):
+def _for_client(chunk, client_wants_usage: bool):
+    """The chunk as the client should see it, or None to drop it.
+
+    Usage the gateway requested for its own billing is removed unless the
+    client asked for it too.
+    """
+    if client_wants_usage or not isinstance(chunk, dict) or "usage" not in chunk:
+        return chunk
+    if not chunk.get("choices"):
+        return None  # usage-only chunk
+    return {k: v for k, v in chunk.items() if k != "usage"}
+
+
+async def _relay(
+    first: dict,
+    chunks: AsyncIterator[dict],
+    billing: Billing,
+    store,
+    *,
+    client_wants_usage: bool = False,
+):
     parts: list[str] = []  # choice 0: the text that may be cached
     billed_parts: list[str] = []  # every choice: what the caller is billed for
     finish_reason = None
@@ -229,19 +290,21 @@ async def _relay(first: dict, chunks: AsyncIterator[dict], org_id: str, store):
 
     try:
         observe(first)
-        yield sse(first)
+        if (out := _for_client(first, client_wants_usage)) is not None:
+            yield sse(out)
         async for chunk in chunks:
             observe(chunk)
-            yield sse(chunk)
+            if (out := _for_client(chunk, client_wants_usage)) is not None:
+                yield sse(out)
         completed = True
     except GatewayError as exc:
-        log.warning("Upstream failed mid-stream for org %s: %s", org_id, exc.message)
+        log.warning("Upstream failed mid-stream for org %s: %s", billing.org_id, exc.message)
         yield sse(exc.body())
         return
     finally:
         # Runs even when the client disconnects mid-stream (the generator is
         # closed at a yield), so tokens already generated are always billed.
-        _charge_in_background(org_id, _completion_tokens(usage, "".join(billed_parts)))
+        billing.settle_in_background(billing.actual(usage, "".join(billed_parts)))
         with contextlib.suppress(Exception):
             await chunks.aclose()
 

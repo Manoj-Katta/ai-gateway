@@ -80,6 +80,8 @@ ai-gateway/
 - Only complete answers (`finish_reason: "stop"`, no tool calls) are stored. Errors, truncated answers and interrupted streams never are.
 - Cache hits return the normal response shape with `usage` set to zero, because nothing was spent with the provider.
 
+**Token budget.** Each request reserves its prompt plus room for the answer (`max_tokens` per choice, or `DEFAULT_COMPLETION_RESERVE`), capped at what's left of the org's budget, in one atomic Lua call. Once the answer is done, the reservation is replaced with the provider's reported usage, or with an estimate when the provider sends none. Failed requests release the answer reservation, and cache hits are billed for the prompt only.
+
 **Response headers.** `X-Cache: HIT | MISS | BYPASS`, `X-Cache-Bypass-Reason`, `X-Similarity-Score`, `X-Lookup-Latency-Ms`, `X-Tokens-Remaining`.
 
 **Errors** use OpenAI's format, so SDKs raise their usual exceptions and retry as normal: 400 invalid request, 401 bad key, 429 over budget (with `Retry-After`), 502 provider error, 504 provider timeout. A failure after streaming has started is sent as an error event.
@@ -96,6 +98,8 @@ ai-gateway/
 | `UPSTREAM_API_KEY` | `GROQ_API_KEY` / `OPENAI_API_KEY` | Provider key. With no URL and no key, a built-in mock provider answers. |
 | `GATEWAY_API_KEYS` | *(empty: dev mode)* | `key:org` pairs, comma-separated |
 | `ORG_TOKEN_BUDGET_PER_MIN` | `5000` | Per-org token budget per minute |
+| `DEFAULT_COMPLETION_RESERVE` | `1024` | Answer tokens reserved up front when a request sets no `max_tokens` |
+| `UPSTREAM_STREAM_USAGE` | `true` | Ask the provider for usage in streams; set `false` for providers that reject `stream_options` |
 | `CACHE_TTL_SECONDS` | `86400` | Ignore cached answers older than this |
 | `MIN_CACHEABLE_WORDS` | `3` | Shorter messages bypass the cache |
 | `CACHE_MAX_TEMPERATURE` | `2.0` | Requests with a higher temperature bypass the cache |

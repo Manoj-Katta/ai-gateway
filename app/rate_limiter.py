@@ -9,34 +9,44 @@ log = logging.getLogger(__name__)
 
 WINDOW_SECONDS = 60
 
-# Reserve tokens only if the whole request fits in the remaining budget.
+# Reserve the prompt plus room for the answer, atomically.
+# The prompt must fit in what's left of the budget; the answer reservation is
+# capped at whatever remains after the prompt, so a large max_tokens can't
+# lock out an org that still has budget. Returns {remaining, reserved}, or
+# {-1, 0} when the prompt doesn't fit.
 RESERVE_LUA = """
 local key = KEYS[1]
-local requested = tonumber(ARGV[1])
-local budget = tonumber(ARGV[2])
-local window = tonumber(ARGV[3])
+local prompt = tonumber(ARGV[1])
+local completion = tonumber(ARGV[2])
+local budget = tonumber(ARGV[3])
+local window = tonumber(ARGV[4])
 
 local current = tonumber(redis.call("GET", key) or "0")
-if current + requested > budget then
-    return -1
+if current + prompt > budget then
+    return {-1, 0}
 end
 
-local updated = redis.call("INCRBY", key, requested)
+local reserved = prompt + math.max(0, math.min(completion, budget - current - prompt))
+local updated = redis.call("INCRBY", key, reserved)
 if redis.call("TTL", key) < 0 then
     redis.call("EXPIRE", key, window)
 end
-return budget - updated
+return {budget - updated, reserved}
 """
 
-# Charge tokens after the fact. Always leaves the key with a TTL: if the window
-# expired mid-stream, a bare INCRBY would recreate the key with no expiry and
-# lock the org out until someone deleted it by hand.
-CHARGE_LUA = """
+# Replace a reservation with the real cost: add (actual - reserved), which is
+# negative when the answer was shorter than reserved. Never goes below zero,
+# and always leaves the key with a TTL: if the window expired mid-stream, a
+# bare INCRBY would recreate the key with no expiry and lock the org out.
+SETTLE_LUA = """
 local key = KEYS[1]
-local tokens = tonumber(ARGV[1])
+local delta = tonumber(ARGV[1])
 local window = tonumber(ARGV[2])
 
-local updated = redis.call("INCRBY", key, tokens)
+local updated = redis.call("INCRBY", key, delta)
+if updated < 0 then
+    updated = redis.call("INCRBY", key, -updated)
+end
 if redis.call("TTL", key) < 0 then
     redis.call("EXPIRE", key, window)
 end
@@ -45,7 +55,7 @@ return updated
 
 redis_client: aioredis.Redis = None
 reserve_script = None
-charge_script = None
+settle_script = None
 
 
 def _key(org_id: str) -> str:
@@ -53,12 +63,12 @@ def _key(org_id: str) -> str:
 
 
 async def init_redis(client: aioredis.Redis | None = None):
-    global redis_client, reserve_script, charge_script
+    global redis_client, reserve_script, settle_script
     redis_client = client or aioredis.from_url(REDIS_URL, decode_responses=True)
     # register_script runs EVALSHA and falls back to EVAL on NOSCRIPT, so the
     # limiter keeps working if Redis was down at startup or restarts later.
     reserve_script = redis_client.register_script(RESERVE_LUA)
-    charge_script = redis_client.register_script(CHARGE_LUA)
+    settle_script = redis_client.register_script(SETTLE_LUA)
 
 
 async def close_redis():
@@ -66,17 +76,23 @@ async def close_redis():
         await redis_client.aclose()
 
 
-async def enforce_token_rate_limit(org_id: str, tokens: int, budget: int) -> int:
-    """Reserve prompt tokens atomically. Fails open if Redis is unreachable."""
+async def enforce_token_rate_limit(
+    org_id: str, prompt_tokens: int, completion_reserve: int, budget: int
+) -> tuple[int, int]:
+    """Reserve tokens atomically; returns (remaining, reserved).
+
+    Fails open (reserves nothing) if Redis is unreachable.
+    """
     if reserve_script is None:
-        return budget
+        return budget, 0
     try:
-        remaining = await reserve_script(
-            keys=[_key(org_id)], args=[tokens, budget, WINDOW_SECONDS]
+        remaining, reserved = await reserve_script(
+            keys=[_key(org_id)],
+            args=[prompt_tokens, completion_reserve, budget, WINDOW_SECONDS],
         )
     except Exception:
         log.warning("Rate limiter unavailable; allowing request for org %s", org_id, exc_info=True)
-        return budget
+        return budget, 0
 
     if int(remaining) < 0:
         retry_after = WINDOW_SECONDS
@@ -90,14 +106,15 @@ async def enforce_token_rate_limit(org_id: str, tokens: int, budget: int) -> int
             code="rate_limit_exceeded",
             headers={"Retry-After": str(retry_after)},
         )
-    return int(remaining)
+    return int(remaining), int(reserved)
 
 
-async def deduct_completion_tokens(org_id: str, tokens: int):
-    """Charge completion tokens once the upstream stream finishes."""
-    if charge_script is None:
+async def settle_tokens(org_id: str, reserved: int, actual: int):
+    """Replace a reservation with the real token cost."""
+    delta = actual - reserved
+    if settle_script is None or delta == 0:
         return
     try:
-        await charge_script(keys=[_key(org_id)], args=[tokens, WINDOW_SECONDS])
+        await settle_script(keys=[_key(org_id)], args=[delta, WINDOW_SECONDS])
     except Exception:
-        log.warning("Could not charge %d completion tokens to org %s", tokens, org_id, exc_info=True)
+        log.warning("Could not settle %d tokens for org %s", delta, org_id, exc_info=True)

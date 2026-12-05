@@ -11,29 +11,29 @@ KEY = "rate_limit:tokens:org_x"
 Q = "How do I scale Kubernetes pods horizontally?"
 
 
-async def test_charging_after_window_expired_sets_a_ttl(gw):
-    await rate_limiter.enforce_token_rate_limit("org_x", 10, 100)
+async def test_settling_after_window_expired_sets_a_ttl(gw):
+    await rate_limiter.enforce_token_rate_limit("org_x", 10, 0, 100)
     await gw.redis.delete(KEY)  # window expires while the answer is streaming
-    await rate_limiter.deduct_completion_tokens("org_x", 50)
+    await rate_limiter.settle_tokens("org_x", reserved=10, actual=60)
     assert 0 < await gw.redis.ttl(KEY) <= rate_limiter.WINDOW_SECONDS
 
 
 async def test_reserve_repairs_a_key_without_ttl(gw):
     await gw.redis.set(KEY, 5)  # e.g. left behind by the old INCRBY path
-    await rate_limiter.enforce_token_rate_limit("org_x", 1, 100)
+    await rate_limiter.enforce_token_rate_limit("org_x", 1, 0, 100)
     assert await gw.redis.ttl(KEY) > 0
 
 
 async def test_limiter_survives_redis_script_cache_flush(gw):
-    await rate_limiter.enforce_token_rate_limit("org_x", 10, 15)
+    await rate_limiter.enforce_token_rate_limit("org_x", 10, 0, 15)
     await gw.redis.script_flush()  # what a Redis restart does
     with pytest.raises(GatewayError) as exc:
-        await rate_limiter.enforce_token_rate_limit("org_x", 10, 15)
+        await rate_limiter.enforce_token_rate_limit("org_x", 10, 0, 15)
     assert exc.value.status == 429
 
 
 async def test_over_budget_is_sdk_rate_limit_error_with_retry_after(gw, monkeypatch):
-    monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 45)
+    monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 40)
     client = gw.sdk(**{"X-Org-Id": "tight"})
     await create(client, messages=user(Q))
     with pytest.raises(openai.RateLimitError) as exc:
@@ -46,7 +46,7 @@ async def test_client_disconnect_still_bills_generated_tokens(gw):
     body = {"model": "m", "messages": user(Q), "stream": True}
     chunks = gateway.upstream.stream(body)
     first = await chunks.__anext__()
-    relay = gateway._relay(first, chunks, "org_dc", store=None)
+    relay = gateway._relay(first, chunks, gateway.Billing("org_dc", 0, 0), store=None)
     await relay.__anext__()  # first chunk reaches the client...
     await relay.__anext__()
     await relay.aclose()  # ...then the client disconnects
