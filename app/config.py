@@ -27,6 +27,11 @@ DEFAULT_COMPLETION_RESERVE = int(os.getenv("DEFAULT_COMPLETION_RESERVE", 1024))
 # billing uses real counts. Disable for providers that reject stream_options.
 UPSTREAM_STREAM_USAGE = os.getenv("UPSTREAM_STREAM_USAGE", "true").lower() not in ("0", "false", "no")
 
+# Circuit breaker: after this many consecutive provider failures (502/504),
+# fail fast with 503 for CIRCUIT_COOLDOWN_S, then let one trial request through.
+CIRCUIT_FAILURE_THRESHOLD = int(os.getenv("CIRCUIT_FAILURE_THRESHOLD", 5))
+CIRCUIT_COOLDOWN_S = float(os.getenv("CIRCUIT_COOLDOWN_S", 30.0))
+
 QDRANT_HOST = os.getenv("QDRANT_HOST", "localhost")
 QDRANT_PORT = int(os.getenv("QDRANT_PORT", 6333))
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")

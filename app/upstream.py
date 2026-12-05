@@ -26,6 +26,8 @@ class Upstream(Protocol):
 
     def stream(self, body: dict) -> AsyncIterator[dict]: ...
 
+    async def list_models(self) -> dict: ...
+
     async def aclose(self) -> None: ...
 
 
@@ -37,13 +39,30 @@ def _error_from_response(resp: httpx.Response) -> GatewayError:
     status = resp.status_code
     if status in (401, 403):
         # The provider rejected the gateway's own credentials: not the caller's fault.
+        # Not a provider fault: a caller can trigger 403 by picking a model the
+        # gateway's key can't use.
         return GatewayError(502, "Upstream provider rejected the gateway's credentials.")
     if status == 429:
         headers = {"Retry-After": resp.headers["retry-after"]} if "retry-after" in resp.headers else None
         return GatewayError(429, f"Upstream rate limit: {message}", headers=headers)
     if 400 <= status < 500:
         return GatewayError(400 if status == 422 else status, message)
+    # Not a provider fault: any status, even 502/503/504, can be tied to the
+    # request (a very long generation, one model being down).
     return GatewayError(502, f"Upstream error ({status}): {message}")
+
+
+# Provider faults (what trips the circuit breaker) are failures to *connect*:
+# they happen before any of the request is sent, so no caller can cause them.
+# Everything else (read timeouts, resets, 5xx, pool exhaustion from many slow
+# streams) can be caused by what a caller sends.
+CONNECT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout)
+
+
+def _timeout_error(exc: httpx.TimeoutException) -> GatewayError:
+    return GatewayError(
+        504, "Upstream LLM timed out.", provider_fault=isinstance(exc, CONNECT_FAILURES)
+    )
 
 
 class HttpUpstream:
@@ -71,9 +90,34 @@ class HttpUpstream:
                 timeout=httpx.Timeout(self.request_timeout, connect=self.idle_timeout),
             )
         except httpx.TimeoutException as exc:
-            raise GatewayError(504, "Upstream LLM timed out.") from exc
+            raise _timeout_error(exc) from exc
         except httpx.HTTPError as exc:
-            raise GatewayError(502, f"Upstream LLM unreachable ({type(exc).__name__}).") from exc
+            raise GatewayError(
+                502,
+                f"Upstream LLM unreachable ({type(exc).__name__}).",
+                provider_fault=isinstance(exc, CONNECT_FAILURES),
+            ) from exc
+        if resp.status_code >= 400:
+            raise _error_from_response(resp)
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise GatewayError(502, "Upstream returned invalid JSON.") from exc
+        if not isinstance(data, dict):
+            raise GatewayError(502, "Upstream returned an unexpected response.")
+        return data
+
+    async def list_models(self) -> dict:
+        try:
+            resp = await self.client.get("/models", timeout=httpx.Timeout(self.idle_timeout))
+        except httpx.TimeoutException as exc:
+            raise _timeout_error(exc) from exc
+        except httpx.HTTPError as exc:
+            raise GatewayError(
+                502,
+                f"Upstream LLM unreachable ({type(exc).__name__}).",
+                provider_fault=isinstance(exc, CONNECT_FAILURES),
+            ) from exc
         if resp.status_code >= 400:
             raise _error_from_response(resp)
         try:
@@ -109,9 +153,13 @@ class HttpUpstream:
                         raise GatewayError(502, f"Upstream error mid-stream: {message}")
                     yield chunk
         except httpx.TimeoutException as exc:
-            raise GatewayError(504, "Upstream LLM timed out.") from exc
+            raise _timeout_error(exc) from exc
         except httpx.HTTPError as exc:
-            raise GatewayError(502, f"Upstream LLM unreachable ({type(exc).__name__}).") from exc
+            raise GatewayError(
+                502,
+                f"Upstream LLM unreachable ({type(exc).__name__}).",
+                provider_fault=isinstance(exc, CONNECT_FAILURES),
+            ) from exc
         except json.JSONDecodeError as exc:
             raise GatewayError(502, "Upstream sent a malformed stream event.") from exc
 
@@ -130,6 +178,9 @@ class MockUpstream:
         )
         prompt_tokens = estimate_tokens(json.dumps(body["messages"]))
         return text, usage_object(prompt_tokens, estimate_tokens(text))
+
+    async def list_models(self) -> dict:
+        return {"object": "list", "data": [{"id": "mock", "object": "model", "created": 0, "owned_by": "ai-gateway"}]}
 
     async def complete(self, body: dict) -> dict:
         text, usage = self._answer(body)

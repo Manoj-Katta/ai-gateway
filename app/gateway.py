@@ -21,11 +21,13 @@ from app.openai_schema import (
     sse,
 )
 from app.rate_limiter import enforce_token_rate_limit, settle_tokens
+from app.circuit_breaker import BreakerUpstream, CircuitBreaker
 from app.upstream import HttpUpstream, MockUpstream, Upstream
 
 log = logging.getLogger(__name__)
 
 upstream: Upstream = None
+breaker: CircuitBreaker | None = None
 
 # Strong references so pending settle tasks aren't garbage-collected.
 _pending_charges: set[asyncio.Task] = set()
@@ -67,9 +69,9 @@ class Billing:
 
 
 def init_upstream():
-    global upstream
+    global upstream, breaker
     if config.UPSTREAM_BASE_URL:
-        upstream = HttpUpstream(
+        inner = HttpUpstream(
             config.UPSTREAM_BASE_URL,
             config.UPSTREAM_API_KEY,
             idle_timeout=config.UPSTREAM_TIMEOUT_S,
@@ -77,7 +79,9 @@ def init_upstream():
         )
     else:
         log.warning("No upstream configured; using the mock provider.")
-        upstream = MockUpstream()
+        inner = MockUpstream()
+    breaker = CircuitBreaker(config.CIRCUIT_FAILURE_THRESHOLD, config.CIRCUIT_COOLDOWN_S)
+    upstream = BreakerUpstream(inner, breaker)
 
 
 async def close_upstream():

@@ -1,10 +1,12 @@
+import asyncio
 import hmac
 import time
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
 
-from app import config, gateway
+from app import cache, config, gateway, rate_limiter
 from app.cache import close_cache, encode_prompt, init_cache
 from app.errors import GatewayError, install_error_handlers
 from app.openai_schema import ChatCompletionRequest
@@ -58,6 +60,39 @@ async def chat_completions(
 ):
     no_cache = "no-cache" in request.headers.get("x-cache-control", "").lower()
     return await gateway.handle_chat(req, org_id, config.ORG_TOKEN_BUDGET_PER_MIN, no_cache)
+
+
+@app.get("/v1/models")
+async def list_models(_org: str = Depends(caller_org)):
+    """The provider's model list, so tools that call it on startup work."""
+    return await gateway.upstream.list_models()
+
+
+async def _check(coro) -> str:
+    try:
+        await asyncio.wait_for(coro, timeout=2.0)
+        return "ok"
+    except Exception:
+        return "down"
+
+
+@app.get("/health")
+async def health():
+    """Liveness/readiness for load balancers and orchestrators.
+
+    503 only when Qdrant is down, since requests fail without it. Redis down
+    (rate limiter fails open) or an open circuit are reported as degraded.
+    """
+    checks = {
+        "qdrant": await _check(cache.qdrant.get_collections()) if cache.qdrant else "down",
+        "redis": await _check(rate_limiter.redis_client.ping()) if rate_limiter.redis_client else "down",
+        "upstream_circuit": gateway.breaker.state if gateway.breaker else "n/a",
+    }
+    healthy = checks["qdrant"] == "ok" and checks["redis"] == "ok" and checks["upstream_circuit"] in ("closed", "n/a")
+    return JSONResponse(
+        {"status": "ok" if healthy else "degraded", "checks": checks},
+        status_code=200 if checks["qdrant"] == "ok" else 503,
+    )
 
 
 class EmbedRequest(BaseModel):
