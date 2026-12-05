@@ -8,21 +8,10 @@ from typing import Callable
 from app import config
 from app.openai_schema import message_text
 
-# Parameters that change the answer: two requests share a cached answer only
-# when these match exactly.
-ANSWER_SHAPING_PARAMS = (
-    "temperature",
-    "top_p",
-    "max_tokens",
-    "max_completion_tokens",
-    "stop",
-    "seed",
-    "response_format",
-    "frequency_penalty",
-    "presence_penalty",
-    "logit_bias",
-    "reasoning_effort",
-)
+# Fields that cannot change the answer. Everything else in the body, including
+# provider-specific extras the gateway doesn't know about, is part of the cache
+# key: unknown fields are treated as answer-shaping by default.
+KEY_EXCLUDED_FIELDS = ("messages", "stream", "stream_options", "user", "metadata", "store")
 
 # Parameters whose answers can't be replayed from a stored text answer.
 UNCACHEABLE_PARAMS = (
@@ -47,15 +36,16 @@ class Decision:
 
 
 def context_hash(body: dict) -> str:
-    """Hash of everything that shapes the answer except the final user message.
+    """Hash of everything that can shape the answer except the last message's text.
 
     Two requests may only share a cached answer when this hash matches, so a
-    "yes" in one conversation can never be answered with a "yes" from another.
+    "yes" in one conversation can never be answered with a "yes" from another,
+    and an answer generated with different parameters is never reused.
     """
     payload = {
-        "model": body["model"],
+        "params": {k: v for k, v in body.items() if k not in KEY_EXCLUDED_FIELDS},
         "history": body["messages"][:-1],
-        "params": {k: body[k] for k in ANSWER_SHAPING_PARAMS if k in body},
+        "last_message_fields": {k: v for k, v in body["messages"][-1].items() if k != "content"},
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 

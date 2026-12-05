@@ -33,7 +33,7 @@ async def test_limiter_survives_redis_script_cache_flush(gw):
 
 
 async def test_over_budget_is_sdk_rate_limit_error_with_retry_after(gw, monkeypatch):
-    monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 30)
+    monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 45)
     client = gw.sdk(**{"X-Org-Id": "tight"})
     await create(client, messages=user(Q))
     with pytest.raises(openai.RateLimitError) as exc:
@@ -80,3 +80,47 @@ def test_parse_api_keys():
     assert config.parse_api_keys("") == {}
     with pytest.raises(ValueError):
         config.parse_api_keys("no-colon")
+
+
+async def test_tool_definitions_count_against_the_budget(gw, monkeypatch):
+    monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 300)
+    big_tool = {"type": "function", "function": {
+        "name": "f", "description": "x" * 4000, "parameters": {"type": "object", "properties": {}}}}
+    with pytest.raises(openai.RateLimitError):
+        await create(gw.sdk(**{"X-Org-Id": "tools"}), messages=user(Q), tools=[big_tool])
+
+
+class TwoChoiceUpstream:
+    """Provider that returns n=2 answers of 400 chars each and no usage."""
+
+    def _choice(self, i):
+        return {"index": i, "message": {"role": "assistant", "content": "x" * 400}, "finish_reason": "stop"}
+
+    async def complete(self, body):
+        return {"id": "c", "object": "chat.completion", "created": 0, "model": body["model"],
+                "choices": [self._choice(0), self._choice(1)]}
+
+    async def stream(self, body):
+        base = {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": body["model"]}
+        for i in (0, 1):
+            yield {**base, "choices": [{"index": i, "delta": {"content": "x" * 400}, "finish_reason": None}]}
+        for i in (0, 1):
+            yield {**base, "choices": [{"index": i, "delta": {}, "finish_reason": "stop"}]}
+
+    async def aclose(self):
+        pass
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_every_choice_is_billed_without_provider_usage(gw, stream):
+    gw.set_upstream(TwoChoiceUpstream())
+    org = f"n2_{stream}"
+    client = gw.sdk(**{"X-Org-Id": org})
+    if stream:
+        _, s = await create(client, messages=user(Q), n=2, stream=True)
+        [c async for c in s]
+        await asyncio.gather(*gateway._pending_charges)
+    else:
+        await create(client, messages=user(Q), n=2)
+    # ~25 prompt tokens + 2 x 100 completion tokens; billing only choice 0 gives ~125.
+    assert int(await gw.redis.get(f"rate_limit:tokens:{org}")) >= 200

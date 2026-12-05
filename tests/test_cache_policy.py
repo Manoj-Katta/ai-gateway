@@ -125,3 +125,25 @@ async def test_expired_entries_are_ignored(gw, monkeypatch):
     await create(client, messages=user(Q))
     monkeypatch.setattr(cache, "CACHE_TTL_SECONDS", 0)
     assert (await create(client, messages=user(Q)))[0]["x-cache"] == "MISS"
+
+
+async def test_unknown_provider_params_are_part_of_the_key(gw):
+    client = gw.sdk()
+    await create(client, messages=user(Q), extra_body={"top_k": 3})
+    assert (await create(client, messages=user(Q), extra_body={"top_k": 50}))[0]["x-cache"] == "MISS"
+    assert (await create(client, messages=user(Q), extra_body={"top_k": 3}))[0]["x-cache"] == "HIT"
+
+
+async def test_last_message_fields_are_part_of_the_key(gw):
+    client = gw.sdk()
+    await create(client, messages=[{"role": "user", "content": Q, "name": "alice"}])
+    headers, _ = await create(client, messages=[{"role": "user", "content": Q, "name": "bob"}])
+    assert headers["x-cache"] == "MISS"
+
+
+async def test_non_shaping_fields_do_not_split_the_cache(gw):
+    client = gw.sdk()
+    await create(client, messages=user(Q), user="end-user-1")
+    assert (await create(client, messages=user(Q), user="end-user-2"))[0]["x-cache"] == "HIT"
+    _, _, _, _ = await stream_text(client, messages=user(Q), stream_options={"include_usage": True})
+    assert (await create(client, messages=user(Q), metadata={"trace": "x"}))[0]["x-cache"] == "HIT"

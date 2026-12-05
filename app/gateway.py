@@ -75,7 +75,9 @@ async def handle_chat(
     t0 = time.perf_counter()
     body = req.upstream_body()
 
-    prompt_tokens = estimate_tokens(json.dumps(body["messages"]))
+    # The whole body: tool definitions and other passthrough fields are sent to
+    # the provider too, so they count against the budget.
+    prompt_tokens = estimate_tokens(json.dumps(body))
     remaining = await enforce_token_rate_limit(org_id, prompt_tokens, budget)
     headers = {"X-Tokens-Remaining": str(remaining)}
 
@@ -149,10 +151,13 @@ async def _complete_from_upstream(body: dict, org_id: str, headers: dict, store)
     resp = await upstream.complete(body)
     choices = resp.get("choices") or [{}]
     first = choices[0]
-    text = (first.get("message") or {}).get("content") or ""
-    await deduct_completion_tokens(
-        org_id, _completion_tokens(resp.get("usage"), text if isinstance(text, str) else "")
+    # Every choice is billed, not just the first (n > 1).
+    all_text = "".join(
+        c.get("message", {}).get("content") or ""
+        for c in choices
+        if isinstance(c.get("message", {}).get("content"), str)
     )
+    await deduct_completion_tokens(org_id, _completion_tokens(resp.get("usage"), all_text))
     if store and len(choices) == 1 and (answer := _storable_text(first)):
         await store(answer)
     return JSONResponse(resp, headers=headers)
@@ -174,7 +179,8 @@ async def _stream_from_upstream(body: dict, org_id: str, headers: dict, store):
 
 
 async def _relay(first: dict, chunks: AsyncIterator[dict], org_id: str, store):
-    parts: list[str] = []
+    parts: list[str] = []  # choice 0: the text that may be cached
+    billed_parts: list[str] = []  # every choice: what the caller is billed for
     finish_reason = None
     saw_tool_calls = False
     usage = None
@@ -185,11 +191,14 @@ async def _relay(first: dict, chunks: AsyncIterator[dict], org_id: str, store):
         if chunk.get("usage"):
             usage = chunk["usage"]
         for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            content = delta.get("content")
+            if isinstance(content, str):
+                billed_parts.append(content)
             if choice.get("index", 0) != 0:
                 continue
-            delta = choice.get("delta") or {}
-            if isinstance(delta.get("content"), str):
-                parts.append(delta["content"])
+            if isinstance(content, str):
+                parts.append(content)
             if delta.get("tool_calls") or delta.get("function_call"):
                 saw_tool_calls = True
             if choice.get("finish_reason"):
@@ -209,7 +218,7 @@ async def _relay(first: dict, chunks: AsyncIterator[dict], org_id: str, store):
     finally:
         # Runs even when the client disconnects mid-stream (the generator is
         # closed at a yield), so tokens already generated are always billed.
-        _charge_in_background(org_id, _completion_tokens(usage, "".join(parts)))
+        _charge_in_background(org_id, _completion_tokens(usage, "".join(billed_parts)))
         with contextlib.suppress(Exception):
             await chunks.aclose()
 

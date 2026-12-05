@@ -75,7 +75,7 @@ ai-gateway/
 **API.** `POST /v1/chat/completions` with the standard OpenAI body, streaming (`"stream": true`) or not. Parameters the gateway doesn't act on (`top_p`, `seed`, provider extras...) pass through to the provider unchanged.
 
 **Cache.**
-- An answer is reused only when the **org, model, conversation before the last message, and answer-shaping parameters** (`temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `response_format`, ...) all match, and the last message is semantically similar (cosine ≥ 0.90). A "yes, go ahead" in one conversation is never answered with another conversation's reply.
+- An answer is reused only when the **org, the conversation before the last message, and every request parameter** (model, `temperature`, `max_tokens`, provider extras, ...; only `stream`, `stream_options`, `user`, `metadata` and `store` are ignored) all match, and the last message is semantically similar (cosine ≥ 0.90). A "yes, go ahead" in one conversation is never answered with another conversation's reply.
 - Requests **bypass** the cache when they use tools, include tool calls or non-text content, set `n > 1` or `logprobs`, have a very short or very long last message, exceed `CACHE_MAX_TEMPERATURE`, or send `X-Cache-Control: no-cache`.
 - Only complete answers (`finish_reason: "stop"`, no tool calls) are stored. Errors, truncated answers and interrupted streams never are.
 - Cache hits return the normal response shape with `usage` set to zero, because nothing was spent with the provider.
