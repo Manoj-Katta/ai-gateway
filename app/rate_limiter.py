@@ -1,9 +1,9 @@
 import logging
 
 import redis.asyncio as aioredis
-from fastapi import HTTPException, status
 
 from app.config import REDIS_URL
+from app.errors import GatewayError
 
 log = logging.getLogger(__name__)
 
@@ -79,9 +79,16 @@ async def enforce_token_rate_limit(org_id: str, tokens: int, budget: int) -> int
         return budget
 
     if int(remaining) < 0:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Token budget ({budget} tokens/min) exceeded for org '{org_id}'.",
+        retry_after = WINDOW_SECONDS
+        try:
+            retry_after = max(1, int(await redis_client.ttl(_key(org_id))))
+        except Exception:
+            pass
+        raise GatewayError(
+            429,
+            f"Token budget ({budget} tokens/min) exceeded for org '{org_id}'.",
+            code="rate_limit_exceeded",
+            headers={"Retry-After": str(retry_after)},
         )
     return int(remaining)
 

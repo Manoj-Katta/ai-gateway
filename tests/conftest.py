@@ -1,16 +1,20 @@
 import asyncio
 import hashlib
-import json
 from types import SimpleNamespace
 
 import fakeredis
 import httpx
 import numpy as np
+import openai
 import pytest
 from qdrant_client import AsyncQdrantClient
 
-from app import cache, config, rate_limiter, streaming
+from app import cache, config, gateway, rate_limiter
+from app.errors import GatewayError
+from app.openai_schema import completion_chunks, completion_object, usage_object
 from main import app
+
+MODEL = "test-model"
 
 
 class FakeEmbedder:
@@ -28,36 +32,58 @@ class FakeEmbedder:
         return vec / norm if norm else vec
 
 
-def chunk(text):
-    return SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=text))])
+class FakeUpstream:
+    """Scripted provider.
+
+    `script` is a list of answer pieces; an Exception in it is raised at that
+    point (at the start = the provider fails before sending anything).
+    """
+
+    def __init__(self, script=("The answer.",), finish_reason="stop", usage=None):
+        self.script = list(script)
+        self.finish_reason = finish_reason
+        self.usage = usage
+        self.bodies: list[dict] = []
+
+    def _text(self):
+        for item in self.script:
+            if isinstance(item, Exception):
+                raise item
+        return "".join(self.script)
+
+    async def complete(self, body):
+        self.bodies.append(body)
+        text = self._text()
+        return completion_object(body["model"], text, self.finish_reason, self.usage or usage_object(10, 5))
+
+    async def stream(self, body):
+        self.bodies.append(body)
+        if self.script and isinstance(self.script[0], Exception):
+            raise self.script[0]
+        include_usage = (body.get("stream_options") or {}).get("include_usage")
+        text = "".join(p for p in self.script if isinstance(p, str))
+        fail_at = next((i for i, p in enumerate(self.script) if isinstance(p, Exception)), None)
+        sent = 0
+        for chunk in completion_chunks(
+            body["model"], text, self.finish_reason, (self.usage or usage_object(10, 5)) if include_usage else None
+        ):
+            content = chunk["choices"][0]["delta"].get("content") if chunk["choices"] else None
+            if fail_at is not None and content:
+                if len("".join(self.script[:fail_at])) <= sent:
+                    raise self.script[fail_at]
+                sent += len(content)
+            yield chunk
+
+    async def aclose(self):
+        pass
 
 
-class FakeLLM:
-    """Stands in for AsyncOpenAI. `script` is a list of str pieces, Exceptions, or ("sleep", s)."""
-
-    def __init__(self, script):
-        self.script = script
-        self.calls = []
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
-
-    async def _create(self, **kwargs):
-        self.calls.append(kwargs)
-        script = self.script
-
-        async def gen():
-            for item in script:
-                if isinstance(item, Exception):
-                    raise item
-                if isinstance(item, tuple) and item[0] == "sleep":
-                    await asyncio.sleep(item[1])
-                    continue
-                yield chunk(item)
-
-        return gen()
+def upstream_error(status=502, message="provider down"):
+    return GatewayError(status, message)
 
 
 @pytest.fixture
-async def gateway(monkeypatch):
+async def gw(monkeypatch):
     cache.embedder = FakeEmbedder()
     cache.embed_lock = asyncio.Lock()
     cache.qdrant = AsyncQdrantClient(location=":memory:")
@@ -66,13 +92,24 @@ async def gateway(monkeypatch):
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     await rate_limiter.init_redis(redis)
 
-    streaming.llm_client = None
+    monkeypatch.setattr(gateway, "upstream", FakeUpstream())
     monkeypatch.setattr(config, "API_KEYS", {})
+    monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 1_000_000)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        yield SimpleNamespace(client=client, redis=redis)
+    http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
+    def sdk(api_key="dev", **headers):
+        return openai.AsyncOpenAI(
+            base_url="http://test/v1",
+            api_key=api_key,
+            http_client=http,
+            max_retries=0,
+            default_headers=headers or None,
+        )
+
+    yield SimpleNamespace(http=http, redis=redis, sdk=sdk, set_upstream=lambda u: setattr(gateway, "upstream", u))
+
+    await http.aclose()
     await cache.qdrant.close()
     await redis.aclose()
 
@@ -81,17 +118,21 @@ async def cached_points() -> int:
     return (await cache.qdrant.count(config.COLLECTION_NAME)).count
 
 
-def sse_text(body: str) -> str:
-    """Reassemble the answer text from an SSE body."""
-    out = []
-    for line in body.splitlines():
-        if not line.startswith("data: ") or line == "data: [DONE]":
-            continue
-        out.append(json.loads(line[len("data: "):])["choices"][0]["delta"]["content"])
-    return "".join(out)
+def user(text):
+    return [{"role": "user", "content": text}]
 
 
-async def ask(client, headers=None, **body):
-    body.setdefault("token_budget", 1_000_000)
-    resp = await client.post("/v1/chat/completions", json=body, headers=headers or {})
-    return resp
+async def create(client, **kwargs):
+    """Call chat.completions.create and return (headers, parsed result)."""
+    kwargs.setdefault("model", MODEL)
+    raw = await client.chat.completions.with_raw_response.create(**kwargs)
+    return raw.headers, raw.parse()
+
+
+async def stream_text(client, **kwargs):
+    """Stream a completion; return (headers, text, finish_reason, chunks)."""
+    headers, stream = await create(client, stream=True, **kwargs)
+    chunks = [c async for c in stream]
+    text = "".join(c.choices[0].delta.content or "" for c in chunks if c.choices)
+    finish = next((c.choices[0].finish_reason for c in chunks if c.choices and c.choices[0].finish_reason), None)
+    return headers, text, finish, chunks

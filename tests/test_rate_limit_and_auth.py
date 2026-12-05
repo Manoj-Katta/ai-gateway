@@ -1,63 +1,78 @@
-import pytest
-from fastapi import HTTPException
+import asyncio
 
-from app import config, rate_limiter
-from tests.conftest import ask
+import openai
+import pytest
+
+from app import config, gateway, rate_limiter
+from app.errors import GatewayError
+from tests.conftest import FakeUpstream, cached_points, create, user
 
 KEY = "rate_limit:tokens:org_x"
+Q = "How do I scale Kubernetes pods horizontally?"
 
 
-async def test_charging_after_window_expired_sets_a_ttl(gateway):
+async def test_charging_after_window_expired_sets_a_ttl(gw):
     await rate_limiter.enforce_token_rate_limit("org_x", 10, 100)
-    await gateway.redis.delete(KEY)  # window expires while the answer is streaming
+    await gw.redis.delete(KEY)  # window expires while the answer is streaming
     await rate_limiter.deduct_completion_tokens("org_x", 50)
-    assert 0 < await gateway.redis.ttl(KEY) <= rate_limiter.WINDOW_SECONDS
+    assert 0 < await gw.redis.ttl(KEY) <= rate_limiter.WINDOW_SECONDS
 
 
-async def test_reserve_repairs_a_key_without_ttl(gateway):
-    await gateway.redis.set(KEY, 5)  # e.g. left behind by the old INCRBY path
+async def test_reserve_repairs_a_key_without_ttl(gw):
+    await gw.redis.set(KEY, 5)  # e.g. left behind by the old INCRBY path
     await rate_limiter.enforce_token_rate_limit("org_x", 1, 100)
-    assert await gateway.redis.ttl(KEY) > 0
+    assert await gw.redis.ttl(KEY) > 0
 
 
-async def test_limiter_survives_redis_script_cache_flush(gateway):
+async def test_limiter_survives_redis_script_cache_flush(gw):
     await rate_limiter.enforce_token_rate_limit("org_x", 10, 15)
-    await gateway.redis.script_flush()  # what a Redis restart does
-    with pytest.raises(HTTPException) as exc:
+    await gw.redis.script_flush()  # what a Redis restart does
+    with pytest.raises(GatewayError) as exc:
         await rate_limiter.enforce_token_rate_limit("org_x", 10, 15)
-    assert exc.value.status_code == 429
+    assert exc.value.status == 429
 
 
-async def test_budget_is_enforced_end_to_end(gateway):
-    body = dict(org_id="tight", prompt="How do I scale Kubernetes pods horizontally?", token_budget=15)
-    assert (await ask(gateway.client, **body)).status_code == 200
-    assert (await ask(gateway.client, **body)).status_code == 429
+async def test_over_budget_is_sdk_rate_limit_error_with_retry_after(gw, monkeypatch):
+    monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 30)
+    client = gw.sdk(**{"X-Org-Id": "tight"})
+    await create(client, messages=user(Q))
+    with pytest.raises(openai.RateLimitError) as exc:
+        await create(client, messages=user(Q))
+    assert 0 < int(exc.value.response.headers["retry-after"]) <= rate_limiter.WINDOW_SECONDS
+
+
+async def test_client_disconnect_still_bills_generated_tokens(gw):
+    gw.set_upstream(FakeUpstream(["word " * 40, "word " * 40]))
+    body = {"model": "m", "messages": user(Q), "stream": True}
+    chunks = gateway.upstream.stream(body)
+    first = await chunks.__anext__()
+    relay = gateway._relay(first, chunks, "org_dc", store=None)
+    await relay.__anext__()  # first chunk reaches the client...
+    await relay.__anext__()
+    await relay.aclose()  # ...then the client disconnects
+    await asyncio.gather(*gateway._pending_charges)
+
+    assert int(await gw.redis.get("rate_limit:tokens:org_dc")) > 0
+    assert await cached_points() == 0
 
 
 @pytest.fixture
 def auth_on(monkeypatch):
     monkeypatch.setattr(config, "API_KEYS", {"key-a": "org_a"})
-    monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 15)
 
 
-async def test_missing_or_wrong_key_is_rejected(gateway, auth_on):
-    prompt = "How do I scale Kubernetes pods horizontally?"
-    assert (await ask(gateway.client, prompt=prompt)).status_code == 401
-    bad = {"Authorization": "Bearer nope"}
-    assert (await ask(gateway.client, headers=bad, prompt=prompt)).status_code == 401
-    resp = await gateway.client.post("/embed", json={"text": "hi"})
-    assert resp.status_code == 401
+async def test_missing_or_wrong_key_is_rejected(gw, auth_on):
+    with pytest.raises(openai.AuthenticationError):
+        await create(gw.sdk(api_key="nope"), messages=user(Q))
+    assert (await gw.http.post("/v1/chat/completions", json={})).status_code == 401
+    assert (await gw.http.post("/embed", json={"text": "hi"})).status_code == 401
 
 
-async def test_org_and_budget_come_from_the_key_not_the_body(gateway, auth_on):
-    headers = {"Authorization": "Bearer key-a"}
-    body = dict(org_id="someone_else", prompt="How do I scale Kubernetes pods horizontally?",
-                token_budget=1_000_000)
-    assert (await ask(gateway.client, headers=headers, **body)).status_code == 200
-    assert await gateway.redis.get("rate_limit:tokens:org_a") is not None
-    assert await gateway.redis.get("rate_limit:tokens:someone_else") is None
-    # Server budget (15) applies, not the 1M the client asked for.
-    assert (await ask(gateway.client, headers=headers, **body)).status_code == 429
+async def test_org_comes_from_the_key_not_headers(gw, auth_on):
+    client = gw.sdk(api_key="key-a", **{"X-Org-Id": "someone_else"})
+    await create(client, messages=user(Q))
+    assert await gw.redis.get("rate_limit:tokens:org_a") is not None
+    assert await gw.redis.get("rate_limit:tokens:someone_else") is None
 
 
 def test_parse_api_keys():

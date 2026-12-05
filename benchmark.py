@@ -1,9 +1,13 @@
+"""Load test against a running gateway, using OpenAI-format streaming requests."""
+
 import asyncio
 import statistics
 import time
+
 import httpx
 
 URL = "http://127.0.0.1:8000/v1/chat/completions"
+MODEL = "llama-3.1-8b-instant"
 
 SEED_PROMPTS = [
     "How do I scale Kubernetes pods horizontally?",
@@ -22,23 +26,22 @@ TEST_PROMPTS = [
 sem = asyncio.Semaphore(4)
 
 
-async def send_request(
-    client: httpx.AsyncClient, prompt: str, org_id: str = "bench_org", budget: int = 50000
-):
+async def send_request(client: httpx.AsyncClient, prompt: str, org_id: str = "bench_org"):
     async with sem:
         t0 = time.perf_counter()
         async with client.stream(
             "POST",
             URL,
+            headers={"X-Org-Id": org_id, "Authorization": "Bearer dev"},
             json={
-                "org_id": org_id,
-                "session_id": "s1",
-                "prompt": prompt,
-                "token_budget": budget,
+                "model": MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": True,
             },
         ) as resp:
-            if resp.status_code == 429:
-                return ("RATE_LIMITED", (time.perf_counter() - t0) * 1000, 0.0, 0.0)
+            if resp.status_code != 200:
+                await resp.aread()
+                return (str(resp.status_code), (time.perf_counter() - t0) * 1000, 0.0, 0.0)
 
             first_byte_ms = None
             async for _ in resp.aiter_lines():
@@ -86,15 +89,13 @@ async def main():
             f"p95: {p95_ttft:.1f}ms"
         )
 
-        print("\n3. Verifying Milestone 4 Redis + Lua Token Rate Limiter (budget=15 tokens)...")
+        # ~2,000-token prompts against the default 5,000 tokens/min budget:
+        # expect 200, then 429s once the budget is used up.
+        print("\n3. Verifying the Redis + Lua token rate limiter (ORG_TOKEN_BUDGET_PER_MIN=5000)...")
         rl_org = f"strict_org_{int(time.time())}"
+        big_prompt = "Summarize this text: " + "lorem ipsum " * 650
         for attempt in range(1, 4):
-            status, ttft, _, _ = await send_request(
-                client,
-                "How do I scale Kubernetes pods horizontally?",
-                org_id=rl_org,
-                budget=15,
-            )
+            status, ttft, _, _ = await send_request(client, big_prompt, org_id=rl_org)
             print(f"   Attempt {attempt} -> {status} ({ttft:.1f}ms)")
 
 
