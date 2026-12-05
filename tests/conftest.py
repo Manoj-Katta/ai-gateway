@@ -74,6 +74,9 @@ class FakeUpstream:
                 sent += len(content)
             yield chunk
 
+    async def list_models(self):
+        return {"object": "list", "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "test"}]}
+
     async def aclose(self):
         pass
 
@@ -93,6 +96,7 @@ async def gw(monkeypatch):
     await rate_limiter.init_redis(redis)
 
     monkeypatch.setattr(gateway, "upstream", FakeUpstream())
+    monkeypatch.setattr(gateway, "breaker", None)
     monkeypatch.setattr(config, "API_KEYS", {})
     monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 1_000_000)
 

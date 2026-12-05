@@ -26,6 +26,8 @@ class Upstream(Protocol):
 
     def stream(self, body: dict) -> AsyncIterator[dict]: ...
 
+    async def list_models(self) -> dict: ...
+
     async def aclose(self) -> None: ...
 
 
@@ -37,13 +39,23 @@ def _error_from_response(resp: httpx.Response) -> GatewayError:
     status = resp.status_code
     if status in (401, 403):
         # The provider rejected the gateway's own credentials: not the caller's fault.
+        # Not a provider fault: a caller can trigger 403 by picking a model the
+        # gateway's key can't use.
         return GatewayError(502, "Upstream provider rejected the gateway's credentials.")
     if status == 429:
         headers = {"Retry-After": resp.headers["retry-after"]} if "retry-after" in resp.headers else None
         return GatewayError(429, f"Upstream rate limit: {message}", headers=headers)
     if 400 <= status < 500:
         return GatewayError(400 if status == 422 else status, message)
-    return GatewayError(502, f"Upstream error ({status}): {message}")
+    return GatewayError(502, f"Upstream error ({status}): {message}", provider_fault=status >= 500)
+
+
+def _timeout_error(exc: httpx.TimeoutException) -> GatewayError:
+    # Can't connect at all: the provider is down. A read timeout can be
+    # caused by the caller (huge prompt, very long answer), so it doesn't
+    # count against the provider.
+    unreachable = isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
+    return GatewayError(504, "Upstream LLM timed out.", provider_fault=unreachable)
 
 
 class HttpUpstream:
@@ -71,9 +83,30 @@ class HttpUpstream:
                 timeout=httpx.Timeout(self.request_timeout, connect=self.idle_timeout),
             )
         except httpx.TimeoutException as exc:
-            raise GatewayError(504, "Upstream LLM timed out.") from exc
+            raise _timeout_error(exc) from exc
         except httpx.HTTPError as exc:
-            raise GatewayError(502, f"Upstream LLM unreachable ({type(exc).__name__}).") from exc
+            raise GatewayError(
+                502, f"Upstream LLM unreachable ({type(exc).__name__}).", provider_fault=True
+            ) from exc
+        if resp.status_code >= 400:
+            raise _error_from_response(resp)
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise GatewayError(502, "Upstream returned invalid JSON.") from exc
+        if not isinstance(data, dict):
+            raise GatewayError(502, "Upstream returned an unexpected response.")
+        return data
+
+    async def list_models(self) -> dict:
+        try:
+            resp = await self.client.get("/models", timeout=httpx.Timeout(self.idle_timeout))
+        except httpx.TimeoutException as exc:
+            raise _timeout_error(exc) from exc
+        except httpx.HTTPError as exc:
+            raise GatewayError(
+                502, f"Upstream LLM unreachable ({type(exc).__name__}).", provider_fault=True
+            ) from exc
         if resp.status_code >= 400:
             raise _error_from_response(resp)
         try:
@@ -109,9 +142,11 @@ class HttpUpstream:
                         raise GatewayError(502, f"Upstream error mid-stream: {message}")
                     yield chunk
         except httpx.TimeoutException as exc:
-            raise GatewayError(504, "Upstream LLM timed out.") from exc
+            raise _timeout_error(exc) from exc
         except httpx.HTTPError as exc:
-            raise GatewayError(502, f"Upstream LLM unreachable ({type(exc).__name__}).") from exc
+            raise GatewayError(
+                502, f"Upstream LLM unreachable ({type(exc).__name__}).", provider_fault=True
+            ) from exc
         except json.JSONDecodeError as exc:
             raise GatewayError(502, "Upstream sent a malformed stream event.") from exc
 
@@ -130,6 +165,9 @@ class MockUpstream:
         )
         prompt_tokens = estimate_tokens(json.dumps(body["messages"]))
         return text, usage_object(prompt_tokens, estimate_tokens(text))
+
+    async def list_models(self) -> dict:
+        return {"object": "list", "data": [{"id": "mock", "object": "model", "created": 0, "owned_by": "ai-gateway"}]}
 
     async def complete(self, body: dict) -> dict:
         text, usage = self._answer(body)

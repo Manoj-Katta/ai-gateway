@@ -13,6 +13,7 @@ ERROR_TYPES = {
     405: "invalid_request_error",
     429: "rate_limit_error",
     502: "upstream_error",
+    503: "service_unavailable",
     504: "upstream_timeout",
 }
 
@@ -25,8 +26,12 @@ class GatewayError(Exception):
         *,
         code: str | None = None,
         headers: dict[str, str] | None = None,
+        provider_fault: bool = False,
     ):
         super().__init__(message)
+        # True only for failures a caller can't cause (provider down or
+        # unreachable); these are what trip the circuit breaker.
+        self.provider_fault = provider_fault
         self.status = status
         self.message = message
         self.code = code
