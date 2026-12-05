@@ -51,9 +51,23 @@ ai-gateway/
 
 1. **Vector Semantic Caching (`Qdrant` + `all-MiniLM-L6-v2`):** Converts incoming prompts into normalized 384-dimensional embeddings and queries Qdrant using Cosine Distance. Paraphrased prompts matching $\ge 0.90$ similarity are served directly from cache without calling upstream LLMs.
 2. **Thread-Safe CPU Inference (`asyncio.Lock` + `asyncio.to_thread`):** Offloads synchronous PyTorch encoding off the FastAPI event loop while serializing CPU matrix multiplications to prevent OpenMP thread thrashing under concurrent load.
-3. **Real-Time Async SSE Streaming:** Streams responses token-by-token over `text/event-stream` (`StreamingResponse`) with diagnostic headers (`X-Cache`, `X-Similarity-Score`, `X-Lookup-Latency-Ms`, `X-Tokens-Remaining`).
+3. **Real-Time Async SSE Streaming:** Streams responses token-by-token over `text/event-stream` as OpenAI-style JSON chunks (`StreamingResponse`) with diagnostic headers (`X-Cache`, `X-Similarity-Score`, `X-Lookup-Latency-Ms`, `X-Tokens-Remaining`).
 4. **Atomic Token-Aware Rate Limiting (`Redis` + `Lua`):** Executes a pre-loaded server-side Lua script via `EVALSHA` to atomically enforce per-organization (`org_id`) prompt and completion token budgets over a 60-second window, eliminating TOCTOU race conditions.
-5. **Circuit Breaker Resiliency:** Wraps upstream LLM completions (`AsyncOpenAI` / Groq) with strict `8.0s` async timeouts and automatic fallback streaming if the upstream provider fails.
+5. **Circuit Breaker Resiliency:** Wraps upstream LLM completions (`AsyncOpenAI` / Groq) with an `8.0s` per-chunk idle timeout and automatic fallback streaming if the upstream provider fails. Fallback and partial answers are never cached.
+6. **Context-Scoped Cache:** Accepts a full `messages` history (or a single `prompt`). A cached answer is only reused when the org, model and the conversation *before* the last user message all match, so a "yes, go ahead" in one conversation is never answered with another conversation's reply. Very short messages and prompts longer than the embedder's window bypass the cache (`X-Cache: BYPASS`), and entries expire after `CACHE_TTL_SECONDS`.
+7. **API-Key Auth:** With `GATEWAY_API_KEYS="key1:org_a,key2:org_b"` set, callers must send `Authorization: Bearer <key>`, and org and token budget come from the server. Without it the gateway runs in dev mode and trusts `org_id` / `token_budget` from the body.
+
+---
+
+## Configuration
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `GATEWAY_API_KEYS` | *(empty: dev mode)* | `key:org` pairs, comma-separated |
+| `ORG_TOKEN_BUDGET_PER_MIN` | `5000` | Per-org budget when auth is on |
+| `CACHE_TTL_SECONDS` | `86400` | Ignore cached answers older than this |
+| `MIN_CACHEABLE_WORDS` | `3` | Shorter messages bypass the cache |
+| `UPSTREAM_TIMEOUT_S` | `8.0` | Max wait for the next upstream chunk |
 
 ---
 
@@ -78,6 +92,13 @@ Measured using `benchmark.py` (`httpx.AsyncClient`, 50 requests, concurrency = 4
 ```bash
 docker compose up --build -d
 python benchmark.py
+```
+
+### Tests
+No Docker needed: tests use in-memory Qdrant, fakeredis and a stub embedder.
+```bash
+pip install -r requirements-dev.txt
+pytest
 ```
 
 ### Option B: Local Development (Qdrant & Redis in Docker, FastAPI on Host)
