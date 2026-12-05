@@ -7,33 +7,33 @@ from app import config, gateway, rate_limiter
 from app.errors import GatewayError
 from tests.conftest import FakeUpstream, cached_points, create, user
 
-KEY = "rate_limit:tokens:org_x"
+KEY = rate_limiter._key("org_x")
 Q = "How do I scale Kubernetes pods horizontally?"
 
 
-async def test_charging_after_window_expired_sets_a_ttl(gw):
-    await rate_limiter.enforce_token_rate_limit("org_x", 10, 100)
+async def test_settling_after_window_expired_sets_a_ttl(gw):
+    await rate_limiter.enforce_token_rate_limit("org_x", 10, 0, 100)
     await gw.redis.delete(KEY)  # window expires while the answer is streaming
-    await rate_limiter.deduct_completion_tokens("org_x", 50)
+    await rate_limiter.settle_tokens("org_x", reserved=10, actual=60, window_id="w")
     assert 0 < await gw.redis.ttl(KEY) <= rate_limiter.WINDOW_SECONDS
 
 
 async def test_reserve_repairs_a_key_without_ttl(gw):
     await gw.redis.set(KEY, 5)  # e.g. left behind by the old INCRBY path
-    await rate_limiter.enforce_token_rate_limit("org_x", 1, 100)
+    await rate_limiter.enforce_token_rate_limit("org_x", 1, 0, 100)
     assert await gw.redis.ttl(KEY) > 0
 
 
 async def test_limiter_survives_redis_script_cache_flush(gw):
-    await rate_limiter.enforce_token_rate_limit("org_x", 10, 15)
+    await rate_limiter.enforce_token_rate_limit("org_x", 10, 0, 15)
     await gw.redis.script_flush()  # what a Redis restart does
     with pytest.raises(GatewayError) as exc:
-        await rate_limiter.enforce_token_rate_limit("org_x", 10, 15)
+        await rate_limiter.enforce_token_rate_limit("org_x", 10, 0, 15)
     assert exc.value.status == 429
 
 
 async def test_over_budget_is_sdk_rate_limit_error_with_retry_after(gw, monkeypatch):
-    monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 45)
+    monkeypatch.setattr(config, "ORG_TOKEN_BUDGET_PER_MIN", 40)
     client = gw.sdk(**{"X-Org-Id": "tight"})
     await create(client, messages=user(Q))
     with pytest.raises(openai.RateLimitError) as exc:
@@ -46,13 +46,13 @@ async def test_client_disconnect_still_bills_generated_tokens(gw):
     body = {"model": "m", "messages": user(Q), "stream": True}
     chunks = gateway.upstream.stream(body)
     first = await chunks.__anext__()
-    relay = gateway._relay(first, chunks, "org_dc", store=None)
+    relay = gateway._relay(first, chunks, gateway.Billing("org_dc", 0, 0), store=None)
     await relay.__anext__()  # first chunk reaches the client...
     await relay.__anext__()
     await relay.aclose()  # ...then the client disconnects
     await asyncio.gather(*gateway._pending_charges)
 
-    assert int(await gw.redis.get("rate_limit:tokens:org_dc")) > 0
+    assert int(await gw.redis.get(rate_limiter._key("org_dc"))) > 0
     assert await cached_points() == 0
 
 
@@ -71,8 +71,8 @@ async def test_missing_or_wrong_key_is_rejected(gw, auth_on):
 async def test_org_comes_from_the_key_not_headers(gw, auth_on):
     client = gw.sdk(api_key="key-a", **{"X-Org-Id": "someone_else"})
     await create(client, messages=user(Q))
-    assert await gw.redis.get("rate_limit:tokens:org_a") is not None
-    assert await gw.redis.get("rate_limit:tokens:someone_else") is None
+    assert await gw.redis.get(rate_limiter._key("org_a")) is not None
+    assert await gw.redis.get(rate_limiter._key("someone_else")) is None
 
 
 def test_parse_api_keys():
@@ -123,7 +123,7 @@ async def test_every_choice_is_billed_without_provider_usage(gw, stream):
     else:
         await create(client, messages=user(Q), n=2)
     # ~25 prompt tokens + 2 x 100 completion tokens; billing only choice 0 gives ~125.
-    assert int(await gw.redis.get(f"rate_limit:tokens:{org}")) >= 200
+    assert int(await gw.redis.get(rate_limiter._key(org))) >= 200
 
 
 class MalformedUpstream:
@@ -161,5 +161,23 @@ async def test_malformed_provider_responses_are_still_billed(gw, stream):
     assert resp.status_code == 200
     await asyncio.gather(*gateway._pending_charges)
     # ~25 prompt tokens + ~200 for the tool-call arguments.
-    assert int(await gw.redis.get(f"rate_limit:tokens:{org}")) >= 200
+    assert int(await gw.redis.get(rate_limiter._key(org))) >= 200
     assert await cached_points() == 0
+
+
+async def test_requests_still_served_when_redis_is_down(gw, monkeypatch):
+    async def down(*args, **kwargs):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(rate_limiter, "reserve_script", down)
+    monkeypatch.setattr(rate_limiter, "settle_script", down)
+    for stream in (False, True):
+        resp = await gw.http.post(
+            "/v1/chat/completions", json={"model": "m", "messages": user(Q), "stream": stream}
+        )
+        assert resp.status_code == 200
+
+
+def test_both_limiter_keys_share_a_cluster_hash_slot():
+    key, gen_key = rate_limiter._keys("acme")
+    assert key == "rate_limit:tokens:{acme}" and gen_key == "rate_limit:tokens:{acme}:gen"
